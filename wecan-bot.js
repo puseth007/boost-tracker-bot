@@ -8,6 +8,7 @@ const {
   deleteDoc,
   getDoc,
   getDocs,
+  getCountFromServer,
   query,
   where,
   onSnapshot,
@@ -37,52 +38,163 @@ try {
   console.error('❌ [WeCan Bot] Firebase initialization error:', e.message);
 }
 
-// Module-level Cache for metadata
+// Module-level Cache for metadata (loaded ONCE, kept live via real-time onSnapshot — zero per-message reads & zero listener leaks!)
 let cachedSellers = [];
 let cachedGroups = [];
 let cachedSystemConfig = null;
+let metadataLoaded = false;
+let metadataLoadPromise = null;
+let metadataListenersAttached = false;
 
 async function loadMetadata() {
   if (!db) return;
-  try {
-    const sellersSnap = await getDoc(doc(db, 'metadata', 'sellers'));
-    if (sellersSnap.exists()) {
-      cachedSellers = sellersSnap.data().names || sellersSnap.data().list || [];
-    }
+  if (metadataLoaded) return;
+  if (metadataLoadPromise) return metadataLoadPromise;
 
-    const teamsSnap = await getDoc(doc(db, 'metadata', 'teams'));
-    if (teamsSnap.exists()) {
-      cachedGroups = teamsSnap.data().list || teamsSnap.data().groups || [];
-    }
+  metadataLoadPromise = (async () => {
+    try {
+      const [sellersSnap, teamsSnap, configSnap] = await Promise.all([
+        getDoc(doc(db, 'metadata', 'sellers')),
+        getDoc(doc(db, 'metadata', 'teams')),
+        getDoc(doc(db, 'metadata', 'system_config')),
+      ]);
 
-    const configSnap = await getDoc(doc(db, 'metadata', 'system_config'));
-    if (configSnap.exists()) {
-      cachedSystemConfig = configSnap.data();
-    }
-
-    // Real-time synchronization for changes from web dashboard
-    onSnapshot(doc(db, 'metadata', 'sellers'), (snap) => {
-      if (snap.exists()) {
-        cachedSellers = snap.data().names || snap.data().list || [];
+      if (sellersSnap.exists()) {
+        cachedSellers = sellersSnap.data().names || sellersSnap.data().list || [];
       }
-    }, (err) => console.error('[WeCan Bot] sellers onSnapshot error:', err.message));
-
-    onSnapshot(doc(db, 'metadata', 'teams'), (snap) => {
-      if (snap.exists()) {
-        cachedGroups = snap.data().list || snap.data().groups || [];
+      if (teamsSnap.exists()) {
+        cachedGroups = teamsSnap.data().list || teamsSnap.data().groups || [];
       }
-    }, (err) => console.error('[WeCan Bot] teams onSnapshot error:', err.message));
-
-    onSnapshot(doc(db, 'metadata', 'system_config'), (snap) => {
-      if (snap.exists()) {
-        cachedSystemConfig = snap.data();
+      if (configSnap.exists()) {
+        cachedSystemConfig = configSnap.data();
       }
-    }, (err) => console.error('[WeCan Bot] config onSnapshot error:', err.message));
-  } catch (err) {
-    console.error('[WeCan Bot] Error loading metadata:', err.message);
-  }
+      metadataLoaded = true;
+
+      // Attach real-time listeners ONCE for instant sync from web dashboard
+      if (!metadataListenersAttached) {
+        metadataListenersAttached = true;
+        onSnapshot(doc(db, 'metadata', 'sellers'), (snap) => {
+          if (snap.exists()) {
+            cachedSellers = snap.data().names || snap.data().list || [];
+          }
+        }, (err) => console.error('[WeCan Bot] sellers onSnapshot error:', err.message));
+
+        onSnapshot(doc(db, 'metadata', 'teams'), (snap) => {
+          if (snap.exists()) {
+            cachedGroups = snap.data().list || snap.data().groups || [];
+          }
+        }, (err) => console.error('[WeCan Bot] teams onSnapshot error:', err.message));
+
+        onSnapshot(doc(db, 'metadata', 'system_config'), (snap) => {
+          if (snap.exists()) {
+            cachedSystemConfig = snap.data();
+          }
+        }, (err) => console.error('[WeCan Bot] config onSnapshot error:', err.message));
+      }
+    } catch (err) {
+      console.error('[WeCan Bot] Error loading metadata:', err.message);
+      metadataLoadPromise = null;
+    }
+  })();
+
+  return metadataLoadPromise;
 }
 loadMetadata();
+
+// Real-time daily orders cache & atomic order counter (avoids downloading 750+ orders per message!)
+let cachedOrderCount = null;
+let orderCountInitPromise = null;
+const todayOrdersState = {
+  date: null,
+  ordersById: new Map(),
+  unsub: null,
+  readyPromise: null,
+};
+
+function initOrderCounter() {
+  if (!db) return Promise.resolve(100);
+  if (cachedOrderCount !== null) return Promise.resolve(cachedOrderCount);
+  if (orderCountInitPromise) return orderCountInitPromise;
+
+  orderCountInitPromise = (async () => {
+    try {
+      const countSnap = await Promise.race([
+        getCountFromServer(collection(db, 'orders')),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('count timeout')), 3000)),
+      ]);
+      cachedOrderCount = countSnap.data().count || 0;
+      console.log(`⚡ [WeCan Bot] Order counter initialized via aggregation: ${cachedOrderCount}`);
+    } catch (err) {
+      // Never fall back to full collection getDocs() scan (protects Firestore daily read quota!)
+      console.warn('[WeCan Bot] Order counter fallback:', err.message);
+      cachedOrderCount = Math.floor(Date.now() / 1000) % 10000;
+    }
+    return cachedOrderCount;
+  })();
+
+  return orderCountInitPromise;
+}
+
+function ensureTodayOrdersListener(targetDate) {
+  if (!db || !targetDate) return Promise.resolve();
+  if (todayOrdersState.date === targetDate && todayOrdersState.readyPromise) {
+    return todayOrdersState.readyPromise;
+  }
+
+  if (todayOrdersState.unsub) {
+    try { todayOrdersState.unsub(); } catch (e) {}
+    todayOrdersState.unsub = null;
+  }
+
+  todayOrdersState.date = targetDate;
+  todayOrdersState.ordersById = new Map();
+
+  let resolveReady;
+  todayOrdersState.readyPromise = new Promise((resolve) => { resolveReady = resolve; });
+
+  const q = query(collection(db, 'orders'), where('date', '==', targetDate));
+  let isFirstSnap = true;
+  todayOrdersState.unsub = onSnapshot(q, (snapshot) => {
+    if (isFirstSnap) {
+      todayOrdersState.ordersById.clear();
+      snapshot.docs.forEach((d) => {
+        todayOrdersState.ordersById.set(d.id, { id: d.id, ...d.data() });
+      });
+      isFirstSnap = false;
+      resolveReady();
+    } else {
+      snapshot.docChanges().forEach((change) => {
+        if (change.type === 'removed') {
+          todayOrdersState.ordersById.delete(change.doc.id);
+        } else {
+          todayOrdersState.ordersById.set(change.doc.id, { id: change.doc.id, ...change.doc.data() });
+        }
+      });
+    }
+  }, (err) => {
+    console.error('[WeCan Bot] todayOrders onSnapshot error:', err.message);
+    if (isFirstSnap) {
+      isFirstSnap = false;
+      resolveReady();
+    }
+  });
+
+  // Safety timeout so first cold boot never hangs longer than 1.5s
+  return Promise.race([
+    todayOrdersState.readyPromise,
+    new Promise((r) => setTimeout(r, 1500)),
+  ]);
+}
+
+function recordOrderInTodayCache(order) {
+  if (!order || !order.id || !order.date) return;
+  if (todayOrdersState.date === order.date) {
+    todayOrdersState.ordersById.set(order.id, { ...order });
+  }
+}
+
+initOrderCounter();
+ensureTodayOrdersListener(getKhmerToday());
 
 function getInitialPaymentKeyboard(orderId, price) {
   const priceStr = price ? ` ($${price})` : '';
@@ -747,31 +859,32 @@ async function saveOrderToFirestore(completeOrder) {
   }
 
   const cleanOrder = sanitizeForFirestore(completeOrder);
-  await setDoc(doc(db, 'orders', completeOrder.id), cleanOrder);
+  recordOrderInTodayCache(cleanOrder);
 
   const seller = completeOrder.sellerName || 'ទូទៅ';
-  const sellerOrderRef = doc(db, 'seller_orders', seller, 'orders', completeOrder.id);
-  await setDoc(sellerOrderRef, cleanOrder, { merge: true });
-
-  const parentRef = doc(db, 'seller_orders', seller);
-  await setDoc(parentRef, {
-    sellerName: seller,
-    teamLeader: completeOrder.teamLeader || 'ឡា ធីតា',
-    lastUpdated: new Date().toISOString(),
-  }, { merge: true });
-
-  // If this order is sold by a commission seller, also save in their sub-collection
-  if (completeOrder.commissionSeller && completeOrder.commissionSeller !== seller) {
-    const commRef = doc(db, 'seller_orders', completeOrder.commissionSeller, 'orders', completeOrder.id);
-    await setDoc(commRef, cleanOrder, { merge: true });
-
-    const commParentRef = doc(db, 'seller_orders', completeOrder.commissionSeller);
-    await setDoc(commParentRef, {
-      sellerName: completeOrder.commissionSeller,
-      teamLeader: seller,
+  const writes = [
+    setDoc(doc(db, 'orders', completeOrder.id), cleanOrder),
+    setDoc(doc(db, 'seller_orders', seller, 'orders', completeOrder.id), cleanOrder, { merge: true }),
+    setDoc(doc(db, 'seller_orders', seller), {
+      sellerName: seller,
+      teamLeader: completeOrder.teamLeader || 'ឡា ធីតា',
       lastUpdated: new Date().toISOString(),
-    }, { merge: true });
+    }, { merge: true }),
+  ];
+
+  // If this order is sold by a commission seller, also save in their sub-collection in parallel
+  if (completeOrder.commissionSeller && completeOrder.commissionSeller !== seller) {
+    writes.push(
+      setDoc(doc(db, 'seller_orders', completeOrder.commissionSeller, 'orders', completeOrder.id), cleanOrder, { merge: true }),
+      setDoc(doc(db, 'seller_orders', completeOrder.commissionSeller), {
+        sellerName: completeOrder.commissionSeller,
+        teamLeader: seller,
+        lastUpdated: new Date().toISOString(),
+      }, { merge: true })
+    );
   }
+
+  await Promise.all(writes);
 }
 
 function splitOrderBlocks(text) {
@@ -804,13 +917,13 @@ function startWeCanBot() {
 
   const bot = new TelegramBot(token, {
     polling: {
-      interval: 300,
+      interval: 100,
       autoStart: true,
-      params: { timeout: 10 },
+      params: { timeout: 30 },
     },
   });
 
-  console.log('🤖 [WeCan Bot @team_wecan_bot] is RUNNING on Cloud! Target: we-can-team');
+  console.log('🤖 [WeCan Bot @team_wecan_bot] is RUNNING on Cloud! Target: we-can-team (Fast Cache Enabled)');
 
   bot.on('polling_error', (err) => {
     console.log('[WeCan Bot Polling notice]:', err.message);
@@ -818,6 +931,35 @@ function startWeCanBot() {
 
   const pendingOrders = new Map();
   const pendingDateConfirmOrders = new Map();
+  // Fast RAM cache for pending_orders drafts (mirrors Firestore pending_orders for 0ms button clicks!)
+  const pendingOrderDrafts = new Map();
+
+  function cachePendingDraft(order) {
+    if (!order || !order.id) return;
+    pendingOrderDrafts.set(order.id, { ...order });
+    // Evict stale draft from RAM after 2 hours (still persisted in Firestore pending_orders)
+    setTimeout(() => {
+      pendingOrderDrafts.delete(order.id);
+    }, 2 * 60 * 60 * 1000);
+  }
+
+  async function loadDraftOrOfficialOrder(orderId) {
+    const cached = pendingOrderDrafts.get(orderId);
+    if (cached) {
+      return { data: cached, isFromPending: true, exists: true };
+    }
+    const pSnap = await getDoc(doc(db, 'pending_orders', orderId));
+    if (pSnap.exists()) {
+      const data = pSnap.data();
+      cachePendingDraft(data);
+      return { data, isFromPending: true, exists: true };
+    }
+    const oSnap = await getDoc(doc(db, 'orders', orderId));
+    if (oSnap.exists()) {
+      return { data: oSnap.data(), isFromPending: false, exists: true };
+    }
+    return { data: null, isFromPending: false, exists: false };
+  }
 
   function formatKhmerDisplayDate(isoDate) {
     if (!isoDate) return '';
@@ -828,11 +970,19 @@ function startWeCanBot() {
     return isoDate;
   }
   loadMetadata();
+  initOrderCounter();
+  ensureTodayOrdersListener(getKhmerToday());
 
   // Listen to deleted_orders to sync in-app deletions directly to Telegram messages
   if (db) {
     try {
+      let deletedOrdersInitialized = false;
       onSnapshot(collection(db, 'deleted_orders'), (snapshot) => {
+        // Skip historical deleted_orders on initial server boot so we don't spam Telegram editMessageText
+        if (!deletedOrdersInitialized) {
+          deletedOrdersInitialized = true;
+          return;
+        }
         snapshot.docChanges().forEach((change) => {
           if (change.type === 'added') {
             const data = change.doc.data();
@@ -866,24 +1016,39 @@ function startWeCanBot() {
 
   async function getNextOrderNumber() {
     if (!db) return Math.floor(Math.random() * 900) + 100;
-    try {
-      const snap = await getDocs(collection(db, 'orders'));
-      return snap.size + 1;
-    } catch (e) {
-      return Math.floor(Math.random() * 900) + 100;
+    if (cachedOrderCount === null) {
+      await initOrderCounter();
     }
+    cachedOrderCount = (cachedOrderCount || 0) + 1;
+    return cachedOrderCount;
   }
 
   async function checkDuplicateOrder({ customerPhone, destination, date }) {
     if (!db || !customerPhone || !date) return null;
     const cleanPhone = customerPhone.replace(/\D/g, '');
+    if (!cleanPhone) return null;
+
+    const today = getKhmerToday();
+    // Fast 0ms path: check live in-memory todayOrders cache for today's date!
+    if (date === today) {
+      await ensureTodayOrdersListener(today);
+      for (const existing of todayOrdersState.ordersById.values()) {
+        const existPhone = (existing.customerPhone || '').replace(/\D/g, '');
+        if (existPhone && (existPhone === cleanPhone || existPhone.endsWith(cleanPhone) || cleanPhone.endsWith(existPhone))) {
+          return existing;
+        }
+      }
+      return null;
+    }
+
+    // Fallback Firestore query for historical/non-today dates
     try {
       const q = query(collection(db, 'orders'), where('date', '==', date));
       const snap = await getDocs(q);
       for (const d of snap.docs) {
         const existing = d.data();
         const existPhone = (existing.customerPhone || '').replace(/\D/g, '');
-        if (existPhone && cleanPhone && (existPhone === cleanPhone || existPhone.endsWith(cleanPhone) || cleanPhone.endsWith(existPhone))) {
+        if (existPhone && (existPhone === cleanPhone || existPhone.endsWith(cleanPhone) || cleanPhone.endsWith(existPhone))) {
           return { id: d.id, ...existing };
         }
       }
@@ -930,15 +1095,14 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
     }).format(new Date());
 
     try {
-      const q = query(collection(db, 'orders'), where('date', '==', today));
-      const snap = await getDocs(q);
-      const count = snap.size;
+      await ensureTodayOrdersListener(today);
+      const todayList = Array.from(todayOrdersState.ordersById.values());
+      const count = todayList.length;
       let totalRevenue = 0;
       let totalTubes = 0;
       let paidCount = 0;
 
-      snap.docs.forEach((d) => {
-        const data = d.data();
+      todayList.forEach((data) => {
         totalRevenue += data.price || 0;
         totalTubes += data.tubes || 0;
         if (data.paymentStatus === 'paid') paidCount++;
@@ -1034,7 +1198,8 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
         completeOrder.sellerCommission = 0;
       }
 
-      await setDoc(doc(db, 'pending_orders', completeOrder.id), sanitizeForFirestore(completeOrder));
+      // Cache draft in RAM immediately (0ms) so Telegram replies BEFORE waiting on Firestore!
+      cachePendingDraft(completeOrder);
 
       const pkgTitle = formatPackageTitle(completeOrder);
       const advisorLine = completeOrder.advisorPhone ? '\n☎️ អ្នកប្រឹក្សា: ' + completeOrder.advisorPhone : '';
@@ -1072,7 +1237,11 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
           completeOrder.telegramChatId = chatId;
           completeOrder.telegramMessageId = sentMsgId;
           completeOrder.telegramBotToken = token;
-          await setDoc(doc(db, 'pending_orders', completeOrder.id), sanitizeForFirestore(completeOrder));
+          cachePendingDraft(completeOrder);
+          // Persist draft to Firestore once in background (non-blocking for instant reply!)
+          setDoc(doc(db, 'pending_orders', completeOrder.id), sanitizeForFirestore(completeOrder)).catch((e) =>
+            console.error('[WeCan Bot] pending_orders bg save error:', e.message)
+          );
           return;
         }
       }
@@ -1117,7 +1286,10 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
           completeOrder.telegramChatId = chatId;
           completeOrder.telegramMessageId = editMessageId;
           completeOrder.telegramBotToken = token;
-          await setDoc(doc(db, 'pending_orders', completeOrder.id), sanitizeForFirestore(completeOrder));
+          cachePendingDraft(completeOrder);
+          setDoc(doc(db, 'pending_orders', completeOrder.id), sanitizeForFirestore(completeOrder)).catch((e) =>
+            console.error('[WeCan Bot] pending_orders bg save error:', e.message)
+          );
           return;
         } catch (e) {}
       }
@@ -1131,7 +1303,10 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
       completeOrder.telegramChatId = chatId;
       completeOrder.telegramMessageId = sentMsg ? sentMsg.message_id : null;
       completeOrder.telegramBotToken = token;
-      await setDoc(doc(db, 'pending_orders', completeOrder.id), sanitizeForFirestore(completeOrder));
+      cachePendingDraft(completeOrder);
+      setDoc(doc(db, 'pending_orders', completeOrder.id), sanitizeForFirestore(completeOrder)).catch((e) =>
+        console.error('[WeCan Bot] pending_orders bg save error:', e.message)
+      );
       return;
     } else {
       const pendingId = `p${Date.now().toString(36)}`;
@@ -1344,8 +1519,11 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
         completeOrder.telegramMessageId = messageId;
         completeOrder.telegramBotToken = token;
 
-        // Save draft in pending_orders (DO NOT SAVE TO orders COLLECTION YET!)
-        await setDoc(doc(db, 'pending_orders', completeOrder.id), sanitizeForFirestore(completeOrder));
+        // Cache draft in RAM immediately (0ms) and persist to Firestore in background
+        cachePendingDraft(completeOrder);
+        setDoc(doc(db, 'pending_orders', completeOrder.id), sanitizeForFirestore(completeOrder)).catch((e) =>
+          console.error('[WeCan Bot] pick pending_orders bg save error:', e.message)
+        );
 
         const pkgTitle = formatPackageTitle(completeOrder);
 
@@ -1363,6 +1541,16 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
             });
           }
         }
+
+        const deliveryTypeBadge = completeOrder.deliveryMethod === 'moto'
+          ? `ម៉ូតូ ($${completeOrder.deliveryFee || 2})`
+          : completeOrder.companyDeliveryType === 'jt_cod'
+          ? `ក្រុមហ៊ុន J&T (COD) ($${completeOrder.deliveryFee || 3})`
+          : completeOrder.companyDeliveryType === 'jt'
+          ? `ក្រុមហ៊ុន J&T ($${completeOrder.deliveryFee || 2.5})`
+          : completeOrder.companyDeliveryType === 'cod'
+          ? `ក្រុមហ៊ុន Vet COD ($${completeOrder.deliveryFee || 3})`
+          : `ក្រុមហ៊ុន Vet ($${completeOrder.deliveryFee || 2})`;
 
         const unitsDetail = formatUnitsDetail(completeOrder);
 
@@ -1403,21 +1591,13 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
       const targetIdx = parts[2];
 
       try {
-        let orderRef = doc(db, 'pending_orders', orderId);
-        let orderSnap = await getDoc(orderRef);
-        let isFromPending = true;
-
-        if (!orderSnap.exists()) {
-          orderRef = doc(db, 'orders', orderId);
-          orderSnap = await getDoc(orderRef);
-          isFromPending = false;
-        }
-
-        if (!orderSnap.exists()) {
+        const loaded = await loadDraftOrOfficialOrder(orderId);
+        if (!loaded.exists) {
           return bot.answerCallbackQuery(queryMsg.id, { text: 'រកមិនឃើញការកុម្ម៉ង់នេះទេ ឬផុតកំណត់!', show_alert: true });
         }
 
-        const orderData = orderSnap.data();
+        const orderData = loaded.data;
+        const isFromPending = loaded.isFromPending;
         let selectedMember = '';
         let commAmount = 0;
         let isCommission = false;
@@ -1429,7 +1609,7 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
           selectedMember = orderData.sellerName || orderData.coLeaderName || orderData.teamLeader || 'មេក្រុម';
           commAmount = 0;
           isCommission = false;
-          await bot.answerCallbackQuery(queryMsg.id, { text: `✅ ${selectedMember} (${ownerRoleTitle} លក់ផ្ទាល់ខ្លួន)` });
+          bot.answerCallbackQuery(queryMsg.id, { text: `✅ ${selectedMember} (${ownerRoleTitle} លក់ផ្ទាល់ខ្លួន)` }).catch(() => {});
         } else {
           const idx = parseInt(targetIdx, 10);
           const members = getCommissionMembersForLeader(orderData.sellerName || orderData.coLeaderName || orderData.teamLeader);
@@ -1438,11 +1618,11 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
           if (isStaffMember(selectedMember)) {
             commAmount = 0;
             isCommission = false;
-            await bot.answerCallbackQuery(queryMsg.id, { text: `✅ ${selectedMember} (បុគ្គលិកប្រាក់ខែ - គ្មានកម្រៃ)` });
+            bot.answerCallbackQuery(queryMsg.id, { text: `✅ ${selectedMember} (បុគ្គលិកប្រាក់ខែ - គ្មានកម្រៃ)` }).catch(() => {});
           } else {
             commAmount = calculateOrderCommission(orderData);
             isCommission = true;
-            await bot.answerCallbackQuery(queryMsg.id, { text: `✅ ${selectedMember} (កម្រៃ +$${commAmount})` });
+            bot.answerCallbackQuery(queryMsg.id, { text: `✅ ${selectedMember} (កម្រៃ +$${commAmount})` }).catch(() => {});
           }
         }
 
@@ -1462,10 +1642,7 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
         };
 
         if (isFromPending) {
-          // Keep in pending_orders until payment is selected!
-          await setDoc(doc(db, 'pending_orders', orderId), sanitizeForFirestore(updatedOrder), { merge: true });
-        } else {
-          await saveOrderToFirestore(updatedOrder);
+          cachePendingDraft(updatedOrder);
         }
 
         const deliveryTypeBadge = updatedOrder.deliveryMethod === 'moto'
@@ -1504,15 +1681,24 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
 -----------------------------------------
 👉 សូមជ្រើសរើសស្ថានភាពទូទាត់ប្រាក់ដើម្បីបញ្ចប់ការកត់ត្រា៖`;
 
-        await bot.editMessageText(promptMsg, {
-          chat_id: chatId,
-          message_id: messageId,
-          reply_markup: {
-            inline_keyboard: getInitialPaymentKeyboard(orderId, updatedOrder.price),
-          },
-        }).catch(err => {
-          if (!err.message?.includes('message is not modified')) console.error('editMessageText error:', err.message);
-        });
+        const dbPersistPromise = isFromPending
+          ? setDoc(doc(db, 'pending_orders', orderId), sanitizeForFirestore(updatedOrder), { merge: true }).catch((e) =>
+              console.error('[WeCan Bot] comm pending_orders save error:', e.message)
+            )
+          : saveOrderToFirestore(updatedOrder);
+
+        await Promise.all([
+          bot.editMessageText(promptMsg, {
+            chat_id: chatId,
+            message_id: messageId,
+            reply_markup: {
+              inline_keyboard: getInitialPaymentKeyboard(orderId, updatedOrder.price),
+            },
+          }).catch(err => {
+            if (!err.message?.includes('message is not modified')) console.error('editMessageText error:', err.message);
+          }),
+          dbPersistPromise,
+        ]);
       } catch (e) {
         console.error('Error handling commission pick:', e);
         bot.answerCallbackQuery(queryMsg.id, { text: `កំហុស: ${e.message}`, show_alert: true }).catch(() => {});
@@ -1534,25 +1720,18 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
       }
 
       try {
-        let orderRef = doc(db, 'pending_orders', orderId);
-        let orderSnap = await getDoc(orderRef);
-        let isFromPending = true;
+        const loaded = await loadDraftOrOfficialOrder(orderId);
+        const isFromPending = loaded.isFromPending;
 
-        if (!orderSnap.exists()) {
-          orderRef = doc(db, 'orders', orderId);
-          orderSnap = await getDoc(orderRef);
-          isFromPending = false;
-        }
-
-        if (!orderSnap.exists()) {
+        if (!loaded.exists) {
           const delSnap = await getDoc(doc(db, 'deleted_orders', orderId)).catch(() => null);
           if (delSnap && delSnap.exists()) {
             const delData = delSnap.data();
             const deletedByName = delData.deletedBy || 'Admin';
-            await bot.answerCallbackQuery(queryMsg.id, {
+            bot.answerCallbackQuery(queryMsg.id, {
               text: `🚫 ការកុម្ម៉ង់នេះត្រូវបានលុបចេញពីប្រព័ន្ធ App ដោយ ${deletedByName} រួចហើយ!`,
               show_alert: true,
-            });
+            }).catch(() => {});
             const ordNum = delData.orderNumber || '';
             const pkgText = delData.packageName || delData.productType || (delData.price ? `$${delData.price}` : '');
             const deletedNotice = `🚫 [បានលុបក្នុង App] ការកុម្ម៉ង់ (#${ordNum}) ត្រូវបានលុបចេញពីប្រព័ន្ធ App ដោយ ${deletedByName}!\n-----------------------------------------\n📞 ភ្ញៀវ: ${delData.customerPhone || 'N/A'}\n🛍️ ឈុត: ${pkgText} ($${delData.price || 0})\n👨‍💼 អ្នកលក់: ${delData.sellerName || 'N/A'}\n📅 កាលបរិច្ឆេទ: ${delData.date || ''}\n-----------------------------------------\n⚠️ ការកុម្ម៉ង់នេះត្រូវបានលុបចេញពីប្រព័ន្ធ App រួចរាល់`;
@@ -1572,7 +1751,7 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
           });
         }
 
-        const existingOrder = orderSnap.data();
+        const existingOrder = loaded.data;
         const updatedOrder = {
           ...existingOrder,
           telegramChatId: chatId || existingOrder.telegramChatId,
@@ -1582,18 +1761,12 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
           updatedAt: new Date().toISOString(),
         };
 
-        // 1. Save to orders collection (official recording)
-        await saveOrderToFirestore(updatedOrder);
-
-        // 2. Remove from pending_orders if present
-        if (isFromPending) {
-          await deleteDoc(doc(db, 'pending_orders', orderId)).catch(() => {});
-        }
-
+        // Immediately stop button spinner & clear RAM draft
         const statusLabel = targetStatus === 'paid' ? '🟢 បានទូទាត់' : '🟠 មិនទាន់ទូទាត់';
-        await bot.answerCallbackQuery(queryMsg.id, {
+        bot.answerCallbackQuery(queryMsg.id, {
           text: `✅ បានកត់ត្រាជោគជ័យ! (${statusLabel})`,
-        });
+        }).catch(() => {});
+        pendingOrderDrafts.delete(orderId);
 
         const payBadge = targetStatus === 'paid'
           ? `🟢 បានទូទាត់ ($${updatedOrder.price})`
@@ -1640,15 +1813,20 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
 -----------------------------------------
 👉 ចុចប៊ូតុងខាងក្រោមដើម្បីប្ដូរស្ថានភាពទូទាត់ប្រាក់៖`;
 
-        await bot.editMessageText(updatedSuccessMsg, {
-          chat_id: chatId,
-          message_id: messageId,
-          reply_markup: {
-            inline_keyboard: getPaymentInlineKeyboard(orderId, targetStatus),
-          },
-        }).catch(err => {
-          if (!err.message?.includes('message is not modified')) console.error('editMessageText error:', err.message);
-        });
+        // Run Telegram UI update + Firestore save + pending_orders cleanup concurrently!
+        await Promise.all([
+          bot.editMessageText(updatedSuccessMsg, {
+            chat_id: chatId,
+            message_id: messageId,
+            reply_markup: {
+              inline_keyboard: getPaymentInlineKeyboard(orderId, targetStatus),
+            },
+          }).catch(err => {
+            if (!err.message?.includes('message is not modified')) console.error('editMessageText error:', err.message);
+          }),
+          saveOrderToFirestore(updatedOrder),
+          isFromPending ? deleteDoc(doc(db, 'pending_orders', orderId)).catch(() => {}) : Promise.resolve(),
+        ]);
       } catch (e) {
         bot.answerCallbackQuery(queryMsg.id, {
           text: `កំហុស: ${e.message}`,
@@ -1804,12 +1982,10 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
           updatedAt: new Date().toISOString(),
         };
 
-        await saveOrderToFirestore(updatedOrder);
-
         const statusLabel = newStatus === 'paid' ? '🟢 បានទូទាត់' : '🟠 មិនទាន់ទូទាត់';
-        await bot.answerCallbackQuery(queryMsg.id, {
+        bot.answerCallbackQuery(queryMsg.id, {
           text: `✅ បានប្ដូរទៅ៖ ${statusLabel} រួចរាល់!`,
-        });
+        }).catch(() => {});
 
         const payBadge = newStatus === 'paid'
           ? `🟢 បានទូទាត់ ($${updatedOrder.price})`
@@ -1856,15 +2032,18 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
 -----------------------------------------
 👉 ចុចប៊ូតុងខាងក្រោមដើម្បីប្ដូរស្ថានភាពទូទាត់ប្រាក់៖`;
 
-        await bot.editMessageText(updatedSuccessMsg, {
-          chat_id: chatId,
-          message_id: messageId,
-          reply_markup: {
-            inline_keyboard: getPaymentInlineKeyboard(orderId, newStatus),
-          },
-        }).catch(err => {
-          if (!err.message?.includes('message is not modified')) console.error('editMessageText error:', err.message);
-        });
+        await Promise.all([
+          bot.editMessageText(updatedSuccessMsg, {
+            chat_id: chatId,
+            message_id: messageId,
+            reply_markup: {
+              inline_keyboard: getPaymentInlineKeyboard(orderId, newStatus),
+            },
+          }).catch(err => {
+            if (!err.message?.includes('message is not modified')) console.error('editMessageText error:', err.message);
+          }),
+          saveOrderToFirestore(updatedOrder),
+        ]);
       } catch (e) {
         bot.answerCallbackQuery(queryMsg.id, {
           text: `កំហុស: ${e.message}`,
@@ -1920,39 +2099,47 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
       const orderId = data.replace('tgcancel_confirm:', '');
       try {
         if (!db) throw new Error('Database not connected');
+        const cachedDraft = pendingOrderDrafts.get(orderId);
+        let ordNum = cachedDraft?.orderNumber || todayOrdersState.ordersById.get(orderId)?.orderNumber || '';
         const orderRef = doc(db, 'orders', orderId);
-        const orderSnap = await getDoc(orderRef);
-        let ordNum = orderSnap.exists() ? (orderSnap.data().orderNumber || '') : '';
         if (!ordNum) {
-          const pSnap = await getDoc(doc(db, 'pending_orders', orderId));
-          if (pSnap.exists()) ordNum = pSnap.data().orderNumber || '';
+          const [orderSnap, pSnap] = await Promise.all([
+            getDoc(orderRef).catch(() => null),
+            getDoc(doc(db, 'pending_orders', orderId)).catch(() => null),
+          ]);
+          ordNum = (orderSnap?.exists() ? orderSnap.data().orderNumber : '') || (pSnap?.exists() ? pSnap.data().orderNumber : '') || '';
         }
 
-        await deleteDoc(orderRef).catch(() => {});
-        await deleteDoc(doc(db, 'pending_orders', orderId)).catch(() => {});
+        pendingOrderDrafts.delete(orderId);
+        todayOrdersState.ordersById.delete(orderId);
 
-        await bot.answerCallbackQuery(queryMsg.id, {
+        bot.answerCallbackQuery(queryMsg.id, {
           text: `❌ ការកុម្ម៉ង់ #${ordNum} ត្រូវបានបោះបង់ និងលុបចេញពីប្រព័ន្ធរួចរាល់!`,
           show_alert: true,
-        });
+        }).catch(() => {});
 
         const origText = queryMsg.message.text || '';
         const cancelledText = `🚫 [បានបោះបង់] ការកុម្ម៉ង់នេះត្រូវបានបោះបង់ និងលុបចេញពីប្រព័ន្ធរួចរាល់! (#${ordNum})\n-----------------------------------------\n${origText.replace(/✅\s*បានកត់ត្រាការកុម្ម៉ង់ដោយជោគជ័យ!|📦\s*ទទួលបានការកុម្ម៉ង់ថ្មី!/g, '🚫 ការកុម្ម៉ង់ត្រូវបានបោះបង់')}`;
 
-        return bot.editMessageText(cancelledText, {
-          chat_id: chatId,
-          message_id: messageId,
-          reply_markup: {
-            inline_keyboard: [
-              [
-                {
-                  text: '❌ បានបោះបង់រួចរាល់',
-                  callback_data: 'noop',
-                },
+        await Promise.all([
+          deleteDoc(orderRef).catch(() => {}),
+          deleteDoc(doc(db, 'pending_orders', orderId)).catch(() => {}),
+          bot.editMessageText(cancelledText, {
+            chat_id: chatId,
+            message_id: messageId,
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  {
+                    text: '❌ បានបោះបង់រួចរាល់',
+                    callback_data: 'noop',
+                  },
+                ],
               ],
-            ],
-          },
-        }).catch(() => {});
+            },
+          }).catch(() => {}),
+        ]);
+        return;
       } catch (err) {
         console.error('[WeCan Bot] Error cancelling order:', err);
         return bot.answerCallbackQuery(queryMsg.id, {

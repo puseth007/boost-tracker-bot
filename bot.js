@@ -9,6 +9,7 @@ const {
   deleteDoc,
   getDoc,
   getDocs,
+  getCountFromServer,
   query,
   where,
   orderBy,
@@ -60,15 +61,17 @@ const dbTeamUnits = getFirestore(teamUnitsApp);
 const PORT = process.env.PORT || 3000;
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('🚀 Boost & Sales Tracker Multi-Bot Server is Online (Build: v2.2.6-staged-payment-confirmation) 24/7!');
+  res.end('🚀 Boost & Sales Tracker Multi-Bot Server is Online (Build: v2.3.0-fast-cache-optimized) 24/7!');
 }).listen(PORT, () => {
   console.log(`📡 Cloud Health Check Server is running on port ${PORT}`);
 });
 
 const CLOUD_URL = 'https://boost-sales-tracker-bot.onrender.com';
 setInterval(() => {
-  https.get(CLOUD_URL, () => {}).on('error', () => {});
-}, 8 * 60 * 1000); // Ping every 8 minutes
+  https.get(CLOUD_URL, (res) => {
+    res.resume(); // Drain response stream to prevent socket leaks
+  }).on('error', () => {});
+}, 5 * 60 * 1000); // Ping every 5 minutes to prevent Render free-tier sleep
 
 function formatPackageTitle(order) {
   if (!order) return 'ឈុត';
@@ -761,14 +764,24 @@ function startBotInstance({ shopName, token, ordersCol, metadataCol, appTitle })
     console.log(`[${shopName}] Error setting deleted_orders listener:`, e.message);
   }
 
+  let cachedTeamUnitsCount = null;
+  let cachedOrdersColCount = null;
   async function getNextOrderNumber(isTeamUnitsOnly = false) {
     try {
       if (isTeamUnitsOnly) {
-        const snap = await getDocs(collection(dbTeamUnits, 'team_units_records'));
-        return snap.size + 1;
+        if (cachedTeamUnitsCount === null) {
+          const cSnap = await getCountFromServer(collection(dbTeamUnits, 'team_units_records'));
+          cachedTeamUnitsCount = cSnap.data().count || 0;
+        }
+        cachedTeamUnitsCount += 1;
+        return cachedTeamUnitsCount;
       }
-      const snap = await getDocs(collection(dbOrders, ordersCol));
-      return snap.size + 1;
+      if (cachedOrdersColCount === null) {
+        const cSnap = await getCountFromServer(collection(dbOrders, ordersCol));
+        cachedOrdersColCount = cSnap.data().count || 0;
+      }
+      cachedOrdersColCount += 1;
+      return cachedOrdersColCount;
     } catch (e) {
       return Math.floor(Math.random() * 900) + 100;
     }
