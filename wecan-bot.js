@@ -307,6 +307,8 @@ function normalizeNameForComparison(name) {
   if (!name) return '';
   let clean = String(name)
     .replace(/[\p{Extended_Pictographic}\uFE0E\uFE0F\s\u200B\u200C\u200D\-_:.]+/gu, '')
+    // Normalize visually identical Khmer Coeng Da (្ដ \u17D2\u178A) -> Coeng Ta (្ត \u17D2\u178F)
+    .replace(/\u17D2\u178A/g, '\u17D2\u178F')
     .toLowerCase();
 
   // Normalize all spelling variants of Sing Eu / Seung Eu:
@@ -324,6 +326,10 @@ function normalizeNameForComparison(name) {
   // Normalize La Thida:
   if (clean.includes('ឡា') && clean.includes('ធីតា')) {
     return 'la_thida_canonical';
+  }
+  // Normalize Cheng Chenda (handles both ជើង ត ឆេង ចិន្តា and ជើង ដ ឆេង ចិន្ដា):
+  if (clean.includes('ចិន្តា') || (clean.includes('ឆេង') && clean.includes('ចិន'))) {
+    return 'cheng_chenda_canonical';
   }
 
   return clean;
@@ -358,7 +364,7 @@ function getCanonicalSellerName(name) {
 
   // 3. Fallback for common unspaced leader/member names
   const knownNames = [
-    'ឡា បុប្ផា', 'ឡា ធីតា', 'ប្រាក់ សុថានី', 'ស៊ីង អុឺ', 'វី សៅបេន',
+    'ឡា បុប្ផា', 'ឡា ធីតា', 'ប្រាក់ សុថានី', 'ស៊ីង អុឺ', 'ឆេង ចិន្តា', 'វី សៅបេន',
     'កៅ យ៉ារីន', 'សាន់ សូលីដា', 'វ៉ា កក្កដា', 'ឃីន ម៉ាលី', 'សឿន ចាន់',
     'សឿន សារ៉ុម', 'តេង សុវណ្ណរត្ន័', 'រ៉េន ស្រីណេត', 'សយ ស្រីណេត',
     'ផល្លី ស្រីណែត', 'ប្រាក់ សុផាន់ណា', 'ព្រុំ វុទ្ធី', 'ឃីន យុន', 'យឺន យុន',

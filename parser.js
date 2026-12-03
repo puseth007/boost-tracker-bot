@@ -69,12 +69,19 @@ const SELLER_COMMISSION_RATES = {
 // Normalize Seller Names (Standardizing Team Leaders)
 function normalizeSellerName(name) {
   if (!name) return 'ទូទៅ';
-  const clean = name.replace(/[\p{Extended_Pictographic}\uFE0E\uFE0F\s\u200B\u200C\u200D]+/gu, '').trim();
+  // Normalize Khmer Coeng Da (្ដ \u17D2\u178A) -> Coeng Ta (្ត \u17D2\u178F) which look visually identical
+  const clean = name
+    .replace(/[\p{Extended_Pictographic}\uFE0E\uFE0F\s\u200B\u200C\u200D]+/gu, '')
+    .replace(/\u17D2\u178A/g, '\u17D2\u178F')
+    .trim();
   if (clean.includes('ស៊ីង') || clean.includes('សុីង') || clean.includes('ស៊ឹង') || clean.includes('សុឺង')) {
     return 'ស៊ីង អ៊ី';
   }
   if (clean.includes('ណាក់') || clean.includes('ចំរើន')) {
     return 'ណាក់ ចំរើន';
+  }
+  if (clean.includes('ចិន្តា') || (clean.includes('ឆេង') && clean.includes('ចិន'))) {
+    return 'ឆេង ចិន្តា';
   }
   return name.trim();
 }
@@ -96,7 +103,7 @@ function detectTeamLeader(rawText = '', sellerName = '') {
           if (/ផល\s*សុម៉ាលីតា/i.test(extracted)) return 'ផល សុម៉ាលីតា';
           if (/ឆេង\s*សម្ភស្ស/i.test(extracted)) return 'ឆេង សម្ភស្ស';
           if (/ឆេង\s*រ៉ាឈីត/i.test(extracted)) return 'ឆេង រ៉ាឈីត';
-          if (/ឆេង\s*ចិន្តា/i.test(extracted)) return 'ឆេង ចិន្តា';
+          if (/ឆេង\s*ចិន(?:្ត|្ដ)ា/i.test(extracted)) return 'ឆេង ចិន្តា';
           if (/វណ្ណ\s*ធីតា/i.test(extracted)) return 'វណ្ណ ធីតា';
           if (/ស៊ីង|សុីង|ស៊ឹង|សុឺង/i.test(extracted)) return 'ស៊ីង អ៊ី';
           return extracted;
@@ -112,7 +119,7 @@ function detectTeamLeader(rawText = '', sellerName = '') {
         if (/ផល\s*សុម៉ាលីតា/i.test(line)) return 'ផល សុម៉ាលីតា';
         if (/ឆេង\s*សម្ភស្ស/i.test(line)) return 'ឆេង សម្ភស្ស';
         if (/ឆេង\s*រ៉ាឈីត/i.test(line)) return 'ឆេង រ៉ាឈីត';
-        if (/ឆេង\s*ចិន្តា/i.test(line)) return 'ឆេង ចិន្តា';
+        if (/ឆេង\s*ចិន(?:្ត|្ដ)ា/i.test(line)) return 'ឆេង ចិន្តា';
         if (/វណ្ណ\s*ធីតា/i.test(line)) return 'វណ្ណ ធីតា';
         if (/ស៊ីង|សុីង|ស៊ឹង|សុឺង/i.test(line)) return 'សុីង អុឺ';
       }
