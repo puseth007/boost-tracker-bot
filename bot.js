@@ -61,7 +61,7 @@ const dbTeamUnits = getFirestore(teamUnitsApp);
 const PORT = process.env.PORT || 3000;
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('🚀 Boost & Sales Tracker Multi-Bot Server is Online (Build: v2.3.1-khmer-coeng-fix) 24/7!');
+  res.end('🚀 Boost & Sales Tracker Multi-Bot Server is Online (Build: v2.3.2-strict-db-seller-check) 24/7!');
 }).listen(PORT, () => {
   console.log(`📡 Cloud Health Check Server is running on port ${PORT}`);
 });

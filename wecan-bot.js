@@ -306,17 +306,29 @@ function getCancelConfirmKeyboard(orderId) {
 function normalizeNameForComparison(name) {
   if (!name) return '';
   let clean = String(name)
-    .replace(/[\p{Extended_Pictographic}\uFE0E\uFE0F\s\u200B\u200C\u200D\-_:.]+/gu, '')
+    .replace(/[\p{Extended_Pictographic}\uFE0E\uFE0F\s\u00A0\u200B-\u200F\uFEFF\-_:.]+/gu, '')
     // Normalize visually identical Khmer Coeng Da (្ដ \u17D2\u178A) -> Coeng Ta (្ត \u17D2\u178F)
     .replace(/\u17D2\u178A/g, '\u17D2\u178F')
     .toLowerCase();
+
+  // Normalize confirmed Khmer spelling variants (synced 100% with Web App initialData.js):
+  clean = clean
+    .replace(/ស្រីនួ/g, 'ស្រីនូ')
+    .replace(/ស្រីឌូ/g, 'ស្រីឌួ')
+    .replace(/សម្ផស្ស/g, 'សម្ភស្ស')
+    .replace(/សុកភ័ត្រា/g, 'សុភ័កត្រា')
+    .replace(/ស្រីនិច្ច/g, 'ស្រីនិច')
+    .replace(/សាវវី/g, 'សាវរី')
+    .replace(/មេតចន្ទី/g, 'ម៉េតចន្ទី')
+    .replace(/(ម៉េត|មេត)សុខឃី/g, 'ម៉េតឃី')
+    .replace(/មេតឃី/g, 'ម៉េតឃី');
 
   // Normalize all spelling variants of Sing Eu / Seung Eu:
   if (clean.includes('ស៊ីង') || clean.includes('សុីង') || clean.includes('ស៊ឹង') || clean.includes('សុឺង') || clean.includes('សឹង')) {
     return 'sing_eu_canonical';
   }
   // Normalize Prak Sothany:
-  if (clean.includes('សុថានី') || clean.includes('សុផានី')) {
+  if (clean.includes('សុថានី') || clean.includes('សុធានី') || clean.includes('សុផានី')) {
     return 'prak_sothany_canonical';
   }
   // Normalize La Bopha:
@@ -335,7 +347,57 @@ function normalizeNameForComparison(name) {
   return clean;
 }
 
-// Canonical Seller Name Resolver (Handles spacing variations like ឡាបុប្ផា vs ឡា បុប្ផា)
+const FALLBACK_KNOWN_NAMES = [
+  'ឡា បុប្ផា', 'ឡា ធីតា', 'ប្រាក់ សុថានី', 'ស៊ីង អុឺ', 'ឆេង ចិន្តា', 'ម៉េត ឃី', 'វី សៅបេន',
+  'កៅ យ៉ារីន', 'សាន់ សូលីដា', 'វ៉ា កក្កដា', 'ឃីន ម៉ាលី', 'សឿន ចាន់',
+  'សឿន សារ៉ុម', 'តេង សុវណ្ណរត្ន័', 'រ៉េន ស្រីណេត', 'សយ ស្រីណេត',
+  'ផល្លី ស្រីណែត', 'ប្រាក់ សុផាន់ណា', 'ព្រុំ វុទ្ធី', 'ឃីន យុន', 'យឺន យុន',
+  'ឡា ស្រីកា', 'ស្រី នួ', 'ស្រី ឌួ', 'ពូ ពន្លក', 'ជុំ ស្រីណុច', 'ចែ ពៅ', 'អុី ឈៀង', 'បូរី', 'សៅ វ៉ាន់ណេត', 'ណាក់ ចំរើន',
+  'គ្រូ តា', 'ឆេង សម្ភស្ស', 'ឆេង ភត្រា', 'ទូច សុភ័កត្រា', 'ផល ស្រីនិច', 'ម៉ុន សាវរី', 'ម៉េត ចន្ទី',
+];
+
+// Strictly verify whether a seller name exists in Team We Can Firestore DB (metadata/teams + metadata/sellers)
+function isRegisteredTeamWeCanSeller(sellerName) {
+  if (!sellerName || typeof sellerName !== 'string') return false;
+  const nNorm = normalizeNameForComparison(sellerName);
+  if (!nNorm || nNorm === 'ទូទៅ' || nNorm === 'អ្នកលក់ទូទៅ' || nNorm === 'general') return false;
+
+  const hasDbRoster = (Array.isArray(cachedGroups) && cachedGroups.length > 0) || (Array.isArray(cachedSellers) && cachedSellers.length > 0);
+
+  // 1. Check in cachedGroups (metadata/teams)
+  if (Array.isArray(cachedGroups)) {
+    for (const g of cachedGroups) {
+      if (g.leaderName && normalizeNameForComparison(g.leaderName) === nNorm) return true;
+      if (g.coLeaderName && normalizeNameForComparison(g.coLeaderName) === nNorm) return true;
+      if (Array.isArray(g.leaderNames) && g.leaderNames.some((l) => l && normalizeNameForComparison(l) === nNorm)) return true;
+      if (Array.isArray(g.members)) {
+        for (const m of g.members) {
+          const mName = typeof m === 'object' ? m?.name : m;
+          if (mName && normalizeNameForComparison(mName) === nNorm) return true;
+        }
+      }
+    }
+  }
+
+  // 2. Check in cachedSellers (metadata/sellers)
+  if (Array.isArray(cachedSellers)) {
+    for (const s of cachedSellers) {
+      const sName = typeof s === 'object' ? s?.name : s;
+      if (sName && normalizeNameForComparison(sName) === nNorm) return true;
+    }
+  }
+
+  // 3. Only if DB roster failed to load (e.g. transient outage), fall back to known canonical list
+  if (!hasDbRoster) {
+    for (const k of FALLBACK_KNOWN_NAMES) {
+      if (normalizeNameForComparison(k) === nNorm) return true;
+    }
+  }
+
+  return false;
+}
+
+// Canonical Seller Name Resolver (Handles spacing/spelling variations like ឡាបុប្ផា vs ឡា បុប្ផា, ម៉េត សុខឃី vs ម៉េត ឃី)
 function getCanonicalSellerName(name) {
   if (!name) return 'ទូទៅ';
   const nNorm = normalizeNameForComparison(name);
@@ -345,6 +407,7 @@ function getCanonicalSellerName(name) {
     for (const g of cachedGroups) {
       const leadNorm = normalizeNameForComparison(g.leaderName);
       if (leadNorm && nNorm === leadNorm) return g.leaderName;
+      if (g.coLeaderName && normalizeNameForComparison(g.coLeaderName) === nNorm) return g.coLeaderName;
       for (const m of (g.members || [])) {
         const mName = typeof m === 'object' ? m.name : m;
         const mNorm = normalizeNameForComparison(mName);
@@ -363,14 +426,7 @@ function getCanonicalSellerName(name) {
   }
 
   // 3. Fallback for common unspaced leader/member names
-  const knownNames = [
-    'ឡា បុប្ផា', 'ឡា ធីតា', 'ប្រាក់ សុថានី', 'ស៊ីង អុឺ', 'ឆេង ចិន្តា', 'វី សៅបេន',
-    'កៅ យ៉ារីន', 'សាន់ សូលីដា', 'វ៉ា កក្កដា', 'ឃីន ម៉ាលី', 'សឿន ចាន់',
-    'សឿន សារ៉ុម', 'តេង សុវណ្ណរត្ន័', 'រ៉េន ស្រីណេត', 'សយ ស្រីណេត',
-    'ផល្លី ស្រីណែត', 'ប្រាក់ សុផាន់ណា', 'ព្រុំ វុទ្ធី', 'ឃីន យុន', 'យឺន យុន',
-    'ឡា ស្រីកា', 'ស្រី នួ', 'ពូ ពន្លក', 'ជុំ ស្រីណុច', 'ចែ ពៅ', 'អុី ឈៀង', 'បូរី', 'សៅ វ៉ាន់ណេត', 'ណាក់ ចំរើន'
-  ];
-  for (const k of knownNames) {
+  for (const k of FALLBACK_KNOWN_NAMES) {
     const kNorm = normalizeNameForComparison(k);
     if (kNorm === nNorm) return k;
   }
@@ -1167,6 +1223,28 @@ Bot នឹងចាប់យក Order ដោយស្វ័យប្រវត្
     if (hasExplicitSeller) {
       const leaderInfo = getTeamLeaderInfo(parsed.sellerName);
       const memberInfo = !leaderInfo ? getMemberTeamInfo(parsed.sellerName) : null;
+      const isKnownInDb = Boolean(leaderInfo || memberInfo || isRegisteredTeamWeCanSeller(parsed.sellerName));
+
+      if (!isKnownInDb) {
+        const rejectMsg = `⚠️ ឈ្មោះរបស់អ្នកមិនទាន់មាននៅក្នុង Team We Can ទេ!
+-----------------------------------------
+🚫 ការកុម្ម៉ង់នេះមិនត្រូវបានកត់ត្រាចូលប្រព័ន្ធឡើយ ពីព្រោះឈ្មោះ «${parsed.sellerName}» មិនមាននៅក្នុងបញ្ជី Database របស់ Team We Can ទេ។
+👉 សូមពិនិត្យអក្ខរាវិរុទ្ធឈ្មោះឡើងវិញ ឬទាក់ទង Admin (Pu Seth) ដើម្បីបន្ថែមឈ្មោះរបស់អ្នកចូលប្រព័ន្ធជាមុនសិន។`;
+
+        console.log(`[WeCan Bot Rejected Unregistered Seller]: "${parsed.sellerName}"`);
+        if (editMessageId) {
+          try {
+            await bot.editMessageText(rejectMsg, {
+              chat_id: chatId,
+              message_id: editMessageId,
+            });
+            return;
+          } catch (e) {}
+        }
+        return bot.sendMessage(chatId, rejectMsg, {
+          reply_to_message_id: replyToMsgId,
+        });
+      }
 
       const orderNumber = await getNextOrderNumber();
       const completeOrder = buildCompleteOrder({
@@ -2176,4 +2254,7 @@ module.exports = {
   getTeamLeaderInfo,
   getCommissionMembersForLeader,
   getCommissionMemberKeyboard,
+  normalizeNameForComparison,
+  isRegisteredTeamWeCanSeller,
+  getCanonicalSellerName,
 };
